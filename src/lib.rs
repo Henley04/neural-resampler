@@ -21,6 +21,7 @@ pub mod backend;
 pub mod cache;
 pub mod config;
 pub mod core;
+pub mod logging;
 
 pub use crate::config::ResamplerConfig;
 pub use crate::core::pipeline::{Engine, RenderRequest, RenderStats};

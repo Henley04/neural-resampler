@@ -192,6 +192,22 @@ is unreachable or slower than 100KB/s (force one via `NR_MODEL_MIRROR`), verifie
 When models are missing, rendering fails with an explicit trilingual error (including the fix); pass `--allow-stub` or set
 `NR_ALLOW_STUB=1` to allow the degraded backend (offline testing only).
 
+## Output Encoding (Windows)
+
+UTAU / OpenUtau runs the resampler as a child process and decodes its stdout / stderr with the
+**system code page** (CP936 on Chinese Windows). Emitting plain UTF-8 therefore shows up as
+mojibake such as `妯″瀷鐩綍` in the editor's log panel. The binary picks the encoding itself:
+
+| Scenario | Output encoding |
+| --- | --- |
+| Redirected by an editor / pipe | System ANSI code page (`GetACP`, 936 on Chinese systems) |
+| Running directly in a console | Console code page (`GetConsoleOutputCP`, follows `chcp`) |
+| Linux / macOS | UTF-8 |
+
+Override it with `NR_LOG_ENCODING`: `utf-8` (force UTF-8, for Windows Terminal, CI or log
+collectors), `ansi`, `oem`, `gbk`, `sjis`, or a numeric code page such as `936`. Logs,
+`--help` and error messages all go through the same path.
+
 ## Testing & CI
 
 ```bash

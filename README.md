@@ -192,6 +192,22 @@ neural-resampler-x86_64-unknown-linux-gnu/
 目录；`NR_SKIP_ENV=1` 跳过自动设置）。模型缺失时渲染会显式报错（三语，含解决
 方法），`--allow-stub` / `NR_ALLOW_STUB=1` 可豁免（仅限离线自测）。
 
+## 输出编码（Windows）
+
+UTAU / OpenUtau 把 resampler 当子进程跑，并按**系统代码页**解码它的 stdout / stderr
+（中文 Windows 上是 CP936）。直接输出 UTF-8 时，编辑器日志面板里的中文就会变成
+「妯″瀷鐩綍」这类乱码。程序会自行判断该用哪种编码：
+
+| 场景 | 输出编码 |
+| --- | --- |
+| 被编辑器 / 管道重定向 | 系统 ANSI 代码页（`GetACP`，中文系统 936） |
+| 直接跑在控制台 | 控制台代码页（`GetConsoleOutputCP`，跟随 `chcp`） |
+| Linux / macOS | UTF-8 |
+
+需要覆盖时设环境变量 `NR_LOG_ENCODING`：`utf-8`（强制 UTF-8，适合 Windows Terminal、
+CI 或日志采集）、`ansi`、`oem`、`gbk`、`sjis`，也可直接给数字代码页（如 `936`）。
+日志、`--help` 与错误信息走同一条编码路径。
+
 ## 测试与 CI
 
 ```bash

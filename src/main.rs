@@ -12,6 +12,54 @@ use neural_resampler::core::pipeline::{engine_from_config, Engine};
 use neural_resampler::core::protocol::UtauParams;
 use std::path::{Path, PathBuf};
 
+/// 按宿主代码页写一行到 stdout，替代 `println!`。
+///
+/// `println!` 直接写 UTF-8 字节，而 OpenUtau 之类的宿主按系统代码页（中文 Windows
+/// 是 GBK）解码子进程输出，中文会变成「妯″瀷鐩綍」。这里统一走转码 writer，细节见
+/// [`neural_resampler::logging`]。写入失败（宿主提前关闭管道等）静默忽略——日志写不
+/// 出去不该影响渲染结果。
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let mut writer = neural_resampler::logging::ConsoleWriter::stdout();
+        let _ = writeln!(writer, $($arg)*);
+    }};
+}
+
+/// 按宿主代码页写一段文本到 stderr。
+fn err_write(text: &str) {
+    use std::io::Write as _;
+    let mut writer = neural_resampler::logging::ConsoleWriter::stderr();
+    let _ = writer.write_all(text.as_bytes());
+    let _ = writeln!(writer);
+    let _ = writer.flush();
+}
+
+/// 解析命令行；失败时按宿主代码页输出 clap 的提示并退出。
+///
+/// clap 默认自己写标准流，中文帮助 / 错误会绕过编码适配层变乱码，所以这里接管输出。
+fn parse_cli<I, T>(args: I) -> Cli
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            use std::io::Write as _;
+            let code = err.exit_code();
+            let mut writer = if err.use_stderr() {
+                neural_resampler::logging::ConsoleWriter::stderr()
+            } else {
+                neural_resampler::logging::ConsoleWriter::stdout()
+            };
+            let _ = write!(writer, "{err}");
+            let _ = writer.flush();
+            std::process::exit(code);
+        }
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "resampler",
@@ -160,10 +208,19 @@ fn globals_to_cli(globals: &[String]) -> Cli {
     let mut args = vec!["resampler".to_string()];
     args.extend_from_slice(globals);
     args.push("info".to_string()); // 占位子命令，保证能解析
-    Cli::parse_from(args)
+    parse_cli(args)
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(err) = run() {
+        // 错误也走转码 writer：模型缺失这类提示是写给用户看的，
+        // 默认的 `Error: ...` 由 std 直接写 UTF-8，会在宿主日志里变成乱码。
+        err_write(&format!("Error: {err:?}"));
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let (globals, rest) = split_global_flags(&raw);
 
@@ -187,7 +244,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let cli = Cli::parse_from(std::env::args());
+    let cli = parse_cli(std::env::args());
     init_logger(&cli.log_level, &cli.log_format);
 
     match cli.command.as_ref() {
@@ -197,8 +254,8 @@ fn main() -> Result<()> {
         Some(Commands::Selftest { out_dir }) => cmd_selftest(&cli, out_dir),
         Some(Commands::Config { output }) => cmd_config(&cli, output),
         None => {
-            // 没有子命令且不是 UTAU 调用 → 打印帮助
-            Cli::parse_from(["resampler", "--help"]);
+            // 没有子命令且不是 UTAU 调用 → 打印帮助（parse_cli 内部会 exit(0)）
+            parse_cli(["resampler", "--help"]);
             Ok(())
         }
     }
@@ -209,6 +266,10 @@ fn init_logger(level: &str, format: &str) {
     let level = log::LevelFilter::from_str(level).unwrap_or(log::LevelFilter::Info);
     let mut builder = env_logger::Builder::new();
     builder.filter_level(level);
+    // 输出统一走按宿主代码页转码的 writer，否则 OpenUtau 日志面板里中文全是乱码。
+    builder.target(env_logger::Target::Pipe(Box::new(
+        neural_resampler::logging::ConsoleWriter::stderr(),
+    )));
     if format.eq_ignore_ascii_case("json") {
         builder.format(|buf, record| {
             use std::io::Write;
@@ -263,7 +324,7 @@ fn ensure_real_vocoder(engine: &Engine, cli: &Cli) -> Result<()> {
         }
     }
     let msg = neural_resampler::core::pipeline::stub_degraded_message();
-    eprintln!("{msg}");
+    err_write(&msg);
     bail!("声码器模型缺失（stub 降级被拒绝渲染）；详见上方说明 / see message above")
 }
 
@@ -291,7 +352,7 @@ fn cmd_render(cli: &Cli, a: &RenderArgs) -> Result<()> {
     let engine = build_engine(cli)?;
     ensure_real_vocoder(&engine, cli)?;
     let stats = engine.run_pipeline(&params)?;
-    println!(
+    outln!(
         "已写出 {:?}：{} 帧 / {:.1}ms / 后端 {} / F0 {} / 耗时 {:.1}ms",
         a.output,
         stats.frames,
@@ -335,7 +396,7 @@ fn cmd_batch(cli: &Cli, list: &Path, jobs: usize) -> Result<()> {
             render_one(&engine, args)?;
         }
     }
-    println!("批量渲染完成：{} 条", lines.len());
+    outln!("批量渲染完成：{} 条", lines.len());
     Ok(())
 }
 
@@ -343,9 +404,12 @@ fn render_one(engine: &Engine, args: &[String]) -> Result<()> {
     let adapter = UtauAdapter::new();
     let params = adapter.parse(args)?;
     let stats = adapter.render(engine, &params)?;
-    println!(
+    outln!(
         "{:?} → {:?}（{} 帧 / {:.1}ms）",
-        params.input_file, params.output_file, stats.frames, stats.duration_ms
+        params.input_file,
+        params.output_file,
+        stats.frames,
+        stats.duration_ms
     );
     Ok(())
 }
@@ -364,26 +428,29 @@ fn cmd_info(cli: &Cli) -> Result<()> {
     let vocoder = cfg.model_path(&cfg.vocoder.model);
     let fcpe = cfg.model_path(&cfg.f0.model);
 
-    println!("neural-resampler {}", neural_resampler::VERSION);
-    println!("构建信息: {}", neural_resampler::BUILD_INFO);
-    println!("配置指纹: {}", cfg.digest());
-    println!("--- 模型 ---");
-    println!("声码器  : {vocoder:?}  [{}]", exists_mark(&vocoder));
-    println!("FCPE    : {fcpe:?}  [{}]", exists_mark(&fcpe));
+    outln!("neural-resampler {}", neural_resampler::VERSION);
+    outln!("构建信息: {}", neural_resampler::BUILD_INFO);
+    outln!("配置指纹: {}", cfg.digest());
+    outln!("--- 模型 ---");
+    outln!("声码器  : {vocoder:?}  [{}]", exists_mark(&vocoder));
+    outln!("FCPE    : {fcpe:?}  [{}]", exists_mark(&fcpe));
     if let Some(hn) = &cfg.vocoder.hnsep_model {
         let p = cfg.model_path(hn);
-        println!("HN-SEP  : {p:?}  [{}]", exists_mark(&p));
+        outln!("HN-SEP  : {p:?}  [{}]", exists_mark(&p));
     }
-    println!("--- 频谱 / F0 ---");
-    println!(
+    outln!("--- 频谱 / F0 ---");
+    outln!(
         "采样率  : {} Hz，Mel {} bin，帧移 {}/{}",
-        cfg.mel.sample_rate, cfg.mel.n_mels, cfg.mel.origin_hop_size, cfg.mel.hop_size
+        cfg.mel.sample_rate,
+        cfg.mel.n_mels,
+        cfg.mel.origin_hop_size,
+        cfg.mel.hop_size
     );
-    println!("F0 后端 : {:?} / 模式 {:?}", cfg.f0.backend, cfg.f0.mode);
+    outln!("F0 后端 : {:?} / 模式 {:?}", cfg.f0.backend, cfg.f0.mode);
     let engine = build_engine(cli)?;
-    println!("--- 运行时 ---");
-    println!("声码器后端: {}", engine.backend_name());
-    println!("F0 后端    : {}", engine.f0_backend_name());
+    outln!("--- 运行时 ---");
+    outln!("声码器后端: {}", engine.backend_name());
+    outln!("F0 后端    : {}", engine.f0_backend_name());
     Ok(())
 }
 
@@ -410,7 +477,7 @@ fn cmd_selftest(cli: &Cli, out_dir: &Path) -> Result<()> {
         })
         .collect();
     neural_resampler::core::audio::write_wav(&input, &samples, sr, 16)?;
-    println!("已生成测试输入: {input:?}");
+    outln!("已生成测试输入: {input:?}");
 
     let params = UtauParams {
         input_file: input.clone(),
@@ -431,9 +498,9 @@ fn cmd_selftest(cli: &Cli, out_dir: &Path) -> Result<()> {
     };
     let engine = build_engine(cli)?;
     let stats = engine.run_pipeline(&params)?;
-    println!("渲染完成: {stats:?}");
+    outln!("渲染完成: {stats:?}");
     let written = neural_resampler::core::audio::read_wav(&output)?;
-    println!(
+    outln!(
         "输出: {output:?}（{} 样本 / {:.1}ms / 峰值 {:.3}）",
         written.len(),
         written.duration_ms(),
@@ -442,7 +509,7 @@ fn cmd_selftest(cli: &Cli, out_dir: &Path) -> Result<()> {
     if written.is_empty() {
         bail!("自检失败：输出为空");
     }
-    println!("自检通过");
+    outln!("自检通过");
     Ok(())
 }
 
@@ -452,7 +519,7 @@ fn cmd_config(cli: &Cli, output: &Path) -> Result<()> {
         None => ResamplerConfig::default_yaml()?,
     };
     cfg.save(output)?;
-    println!("已导出配置: {output:?}");
+    outln!("已导出配置: {output:?}");
     Ok(())
 }
 

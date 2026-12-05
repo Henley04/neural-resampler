@@ -26,6 +26,7 @@ information, while the command line gives you the specific cause:
 | macOS says it "cannot be opened" | Unsigned binary | `xattr -d com.apple.quarantine ./resampler` |
 | No reaction inside UTAU | Path contains spaces or Chinese characters | Put the program in a pure-English, space-free path, e.g. `C:\nr\` |
 | pitchBend warnings in the log | Abnormal pitchBend string length | Already handled gracefully: only trailing characters are dropped; the overall rendering is unaffected |
+| Chinese log text shows up as mojibake such as `妯″瀷鐩綍` | The host decodes child process output with the system code page (CP936 on Chinese Windows) | Fixed in v0.1.6, which transcodes to that code page; on older builds set `NR_LOG_ENCODING=gbk` as a workaround |
 
 ## Which Layer Is the Problem In?
 
